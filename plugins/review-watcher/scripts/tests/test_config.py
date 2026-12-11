@@ -34,7 +34,7 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(config.REQUIRED, ("review-command",))
 
     def test_should_report_built_in_defaults(self):
-        self.assertEqual(self.get("interval-seconds")["value"], 300)
+        self.assertEqual(self.get("interval-seconds")["value"], 120)
         self.assertEqual(self.get("stale-minutes")["value"], 45)
         self.assertEqual(self.get("launcher")["value"], "auto")
         self.assertIsNone(self.get("model")["value"])
@@ -109,7 +109,7 @@ class ConfigTest(unittest.TestCase):
         self.set("interval-seconds", "600")
         self.set("review-command", "/x {repo} {pr}")
         self.assertEqual(config.unset("interval-seconds", self.env, self.home)["source"], "default")
-        self.assertEqual(self.get("interval-seconds")["value"], 300)
+        self.assertEqual(self.get("interval-seconds")["value"], 120)
         self.assertEqual(config.unset("review-command", self.env, self.home)["source"], "unset")
         self.assertEqual(json.loads(self.path().read_text(encoding="utf-8")), {})
 
@@ -247,7 +247,7 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(cfg["reviewCommand"], "/r {repo} {pr}")
         self.assertEqual(cfg["launcher"], "tmux")
         self.assertIsNone(cfg["afterReportCommand"])
-        self.assertEqual(cfg["intervalSeconds"], 300)
+        self.assertEqual(cfg["intervalSeconds"], 120)
         self.assertEqual(cfg["reposRoot"], str(Path(self.home) / "GitHub"))
         self.assertEqual(set(cfg), {key for key, *_ in config.SETTINGS.values()})
 
