@@ -197,7 +197,7 @@ SETTINGS = {
     "after-report-command": ("afterReportCommand", command_validator("after-report command", targets_pr=False), None),
     "model": ("model", validate_token, None),
     "effort": ("effort", validate_token, None),
-    "interval-seconds": ("intervalSeconds", int_validator(60), 300),
+    "interval-seconds": ("intervalSeconds", int_validator(60), 120),
     "stale-minutes": ("staleMinutes", int_validator(1), 45),
     "launcher": ("launcher", choice_validator(*LAUNCHERS), "auto"),
     "repos-root": ("reposRoot", validate_path, None),

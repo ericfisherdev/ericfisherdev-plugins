@@ -6,7 +6,7 @@ The watcher runs in its own tab or tmux window, titled `Review Watcher`. The rev
 
 ## What it does
 
-Every tick (default 5 minutes) the watcher:
+Every tick (default 2 minutes) the watcher:
 
 1. Folds the reports that finished sessions left in the ledger and raises a `stale-session` event for sessions with no report after 45 minutes.
 2. Re-reads the watched repositories from `repos.json`. With none, or with a file it cannot read, it notes that and skips the scan.
@@ -71,7 +71,7 @@ Stored in `~/.claude/review-watcher/config.json` (under `$CLAUDE_CONFIG_DIR` whe
 | `afterReportCommand` | `after-report-command` | unset (no extra step) | Slash command a session runs as its last action, only after its report succeeds, for example one that closes its own tab. Same character rules; `{repo}` and `{pr}` are optional. |
 | `model` | `model` | unset (no `--model` flag) | Model for the session tabs. Letters, digits, `.`, `_`, `-`; a bracketed name such as `opus[1m]` is refused. |
 | `effort` | `effort` | unset (no `--effort` flag) | Effort level for the session tabs. Same character set. |
-| `intervalSeconds` | `interval-seconds` | 300 | Seconds between ticks, at least 60. Doubled for one tick after a GitHub rate limit. |
+| `intervalSeconds` | `interval-seconds` | 120 | Seconds between ticks, at least 60. Doubled for one tick after a GitHub rate limit. |
 | `staleMinutes` | `stale-minutes` | 45 | Minutes without a report before a `stale-session` event. |
 | `launcher` | `launcher` | auto | `auto`, `windows`, `wsl` or `tmux`. `auto` picks WSL when `WSL_DISTRO_NAME` is set, Windows on Windows or under MSYS, else tmux. |
 | `reposRoot` | `repos-root` | `~/GitHub` | Directory that holds your repo clones, each at `{reposRoot}/{name}`. The watcher tab opens here. |
