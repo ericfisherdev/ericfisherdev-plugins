@@ -56,7 +56,17 @@ class Category(Enum):
 class Event(Enum):
     APPROVE = "APPROVE"
     REQUEST_CHANGES = "REQUEST_CHANGES"
-    COMMENT = "COMMENT"
+
+
+@dataclass(frozen=True)
+class Verdict:
+    """What to post. `event` is None when nothing should be: the review never posts a bare comment."""
+    event: Optional[Event]
+    withheld: str = ""
+
+    @property
+    def label(self) -> str:
+        return self.event.value if self.event else f"none ({self.withheld})"
 
 
 class Anchor(Enum):
@@ -193,13 +203,23 @@ def place(finding: Finding, anchors: Dict[str, List[List[int]]]) -> None:
     finding.start_line = None
 
 
-def propose_event(findings: List[Finding], own_pr: bool, draft: bool, unreviewed: bool = False) -> Event:
-    """An approval never covers files nobody read, so skipped files cap a clean review at COMMENT."""
-    if own_pr or draft:
-        return Event.COMMENT
-    if any(f.blocking for f in findings):
-        return Event.REQUEST_CHANGES
-    return Event.COMMENT if unreviewed else Event.APPROVE
+def decide_verdict(blocking: bool, *, own_pr: bool, draft: bool, head_moved: bool = False,
+                   unreviewed: bool = False) -> Verdict:
+    """A review is a change request or an approval, never a bare comment, so anything else is withheld.
+
+    An approval never covers files nobody read, so skipped files withhold a clean review.
+    """
+    if own_pr:
+        return Verdict(None, "your own PR: GitHub allows no approval or change request on it")
+    if draft:
+        return Verdict(None, "a draft: not ready for a verdict")
+    if head_moved:
+        return Verdict(None, "the PR head moved after this review; the new commits need their own review")
+    if blocking:
+        return Verdict(Event.REQUEST_CHANGES)
+    if unreviewed:
+        return Verdict(None, "files nobody read, so it cannot be approved")
+    return Verdict(Event.APPROVE)
 
 
 def number(findings: List[Finding]) -> List[Finding]:
@@ -213,10 +233,10 @@ def label(finding: Finding) -> str:
     return finding.severity.value.capitalize() + (", blocking" if finding.blocking else "")
 
 
-def render(plan: dict, findings: List[Finding], dropped: List[dict], summary: str, event: Event) -> str:
+def render(plan: dict, findings: List[Finding], dropped: List[dict], summary: str, verdict: Verdict) -> str:
     lines = [f"## {plan['repo']}#{plan['pr']}: {plan['title']}", "",
              f"Reviewed `{plan['head'][:9]}` ({plan['mode']}, {plan['band']}, {plan['lines']} lines). "
-             f"Proposed review: **{event.value}**.", ""]
+             f"Proposed review: **{verdict.label}**.", ""]
     if summary:
         lines += [summary, ""]
     if not findings:
@@ -234,7 +254,7 @@ def render(plan: dict, findings: List[Finding], dropped: List[dict], summary: st
                   f"{item.get('reason', 'no reason given')}" for item in dropped]
         lines.append("")
     if plan.get("unreviewed"):
-        lines += [f"Not reviewed ({len(plan['unreviewed'])} lockfile, generated, vendored or binary file(s)), so this "
+        lines += [f"Not reviewed ({len(plan['unreviewed'])} oversized lockfile, generated, vendored or binary file(s)), so this "
                   "review cannot approve: " + ", ".join(f"`{path}`" for path in plan["unreviewed"]), ""]
     if plan.get("review_decision"):
         lines.append(f"Current review state on GitHub: {plan['review_decision']}.")
@@ -250,10 +270,10 @@ def refuter_prompt(run: Path, tree: Optional[str]) -> str:
             f"Write your verdicts to {run / 'refuted.json'} and reply with only the count of each verdict.")
 
 
-def record_pass(ledger: Ledger, plan: dict, findings: List[Finding], dropped: List[dict], event: Event, now: str) -> None:
+def record_pass(ledger: Ledger, plan: dict, findings: List[Finding], dropped: List[dict], verdict: Verdict, now: str) -> None:
     sha = plan["head"]
     ledger.open_pass({"sha": sha, "at": now, "mode": plan["mode"], "band": plan["band"],
-                      "kept": len(findings), "dropped": len(dropped), "proposed": event.value})
+                      "kept": len(findings), "dropped": len(dropped), "proposed": verdict.label})
     for finding in findings:
         ledger.record(finding.ledger_key, sha, Disposition.PENDING, "awaiting the reviewer's selection",
                       title=finding.title, file=finding.file, line=finding.line,
@@ -287,13 +307,14 @@ def finalize(repo: str, pr: int, *, root: Path, now: str) -> dict:
     for finding in findings:
         place(finding, anchors)
     findings = number(findings)
-    event = propose_event(findings, plan.get("own_pr", False), plan.get("draft", False), bool(plan.get("unreviewed")))
-    record_pass(Ledger.load(dirs.ledger), plan, findings, dropped, event, now)
+    verdict = decide_verdict(any(f.blocking for f in findings), own_pr=plan.get("own_pr", False),
+                             draft=plan.get("draft", False), unreviewed=bool(plan.get("unreviewed")))
+    record_pass(Ledger.load(dirs.ledger), plan, findings, dropped, verdict, now)
     (dirs.run / "findings.json").write_text(json.dumps(
-        {"summary": summary, "proposed_event": event.value, "findings": [f.to_json() for f in findings],
+        {"summary": summary, "proposed_event": verdict.label, "findings": [f.to_json() for f in findings],
          "dropped": dropped}, indent=2) + "\n", encoding="utf-8")
     return {"status": "ready", "total": len(findings), "blocking": sum(f.blocking for f in findings),
-            "proposed_event": event.value, "markdown": render(plan, findings, dropped, summary, event)}
+            "proposed_event": verdict.label, "markdown": render(plan, findings, dropped, summary, verdict)}
 
 
 def main(argv=None) -> int:

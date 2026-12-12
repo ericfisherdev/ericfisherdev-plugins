@@ -32,7 +32,7 @@ The session that runs the command never reads the diff. Agents exchange files, n
 
 `reach-lens` also runs on a diff of any size that deletes or renames a file. It needs a tree, so it is skipped in a diff-only review.
 
-Lines are counted after lockfiles, generated, vendored and binary files are left out, and a deleted file counts as one line: reviewers see a marker for it, and its removed content is kept in a separate file for the lens that traces what still refers to it.
+Lines are counted after lockfiles, generated, vendored and binary files are left out (a lockfile of up to 2000 changed lines still goes to the data and deploy reviewer, which checks it against the manifests), and a deleted file counts as one line: reviewers see a marker for it, and its removed content is kept in a separate file for the lens that traces what still refers to it.
 
 | Agent | Model | Looks for |
 |---|---|---|
@@ -65,7 +65,6 @@ The design follows a benchmark of three earlier review toolkits on the same set 
 |---|---|
 | `--auto` | Post every verified finding without asking; approve when there are none |
 | `--full` | Ignore earlier passes and review the whole PR again |
-| `--comment-only` | Never approve or request changes |
 | `--dry-run` | Run everything, show the findings and the payload, post nothing |
 
 ## The review event
@@ -73,10 +72,11 @@ The design follows a benchmark of three earlier review toolkits on the same set 
 | Situation | Event |
 |---|---|
 | A selected finding is blocking | `REQUEST_CHANGES` |
-| Nothing selected is blocking | `APPROVE` |
-| Nothing selected is blocking, but the diff has files that were not reviewed (lockfiles, generated, vendored, binary) | `COMMENT`, naming the files |
-| Your own PR, a draft, `--comment-only`, or the PR head moved after the review | `COMMENT` |
+| Nothing selected is blocking | `APPROVE`, with any non-blocking findings as comments |
+| Your own PR, a draft, the PR head moved after the review, or the diff has files that were not reviewed (generated, vendored, binary, or a lockfile over 2000 changed lines) | nothing is posted; the outcome is `skipped` with the reason |
 | Nothing selected | nothing is posted, unless you choose a plain approval |
+
+A review is never a bare comment: it is a change request or an approval, so a bare `COMMENT` that sets no review decision is not posted.
 
 Severity is `critical`, `major`, `minor` or `nit`. Blocking is a separate decision: a runtime consequence, on a reachable path, where merging is worse than not merging. See `rules/severity.md`.
 
@@ -109,7 +109,7 @@ The ledger makes a second review converge instead of drifting:
 /review-watcher:setup
 ```
 
-and give `/pr-reviewer:review {repo} {pr}` as the review command (add `--auto` for unattended posting, or `--comment-only`). Each session tab then runs one review and ends with `Outcome: posted|skipped|no-op|failed`, the same four outcomes review-watcher's report command takes.
+and give `/pr-reviewer:review {repo} {pr}` as the review command (add `--auto` for unattended posting). Each session tab then runs one review and ends with `Outcome: posted|skipped|no-op|failed`, the same four outcomes review-watcher's report command takes.
 
 Because the review never switches a branch in its working directory, review-watcher's default `no-worktree-dir` of `clone` is safe with it.
 

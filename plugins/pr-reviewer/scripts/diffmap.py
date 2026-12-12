@@ -18,6 +18,10 @@ HUNK_HEADER = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 CHUNK_LINES = 800
 MAX_CHUNKS = 4
 
+# A lockfile with more changed lines than this is treated as noise and left unreviewed; smaller ones go to the
+# data and deploy reviewer, which checks them against the manifest instead of reading them line by line.
+LOCKFILE_REVIEW_LIMIT = 2000
+
 LOCKFILES = frozenset({
     "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb", "composer.lock",
     "cargo.lock", "poetry.lock", "uv.lock", "pipfile.lock", "gemfile.lock", "go.sum", "flake.lock",
@@ -49,6 +53,7 @@ class FileStatus(Enum):
 class FileKind(Enum):
     CODE = "code"
     DATA_DEPLOY = "data-deploy"
+    LOCKFILE = "lockfile"
     NOISE = "noise"
 
 
@@ -83,9 +88,14 @@ class FileDiff:
         return classify(self)
 
     @property
+    def in_main_diff(self) -> bool:
+        """Whether the code reviewers read this file. Lockfiles reach only the data and deploy reviewer."""
+        return self.kind in (FileKind.CODE, FileKind.DATA_DEPLOY)
+
+    @property
     def review_lines(self) -> int:
         """Changed lines a reviewer has to read. A deleted file is shown as one marker line."""
-        if self.kind is FileKind.NOISE:
+        if not self.in_main_diff:
             return 0
         return 1 if self.status is FileStatus.DELETED else self.changed
 
@@ -162,8 +172,10 @@ def classify(record: FileDiff) -> FileKind:
     path = PurePosixPath(record.path.lower())
     name = path.name
     dirs = set(path.parts[:-1])
-    if record.binary or name in LOCKFILES or dirs & GENERATED_DIRS or name.endswith(GENERATED_SUFFIXES):
+    if record.binary or dirs & GENERATED_DIRS or name.endswith(GENERATED_SUFFIXES):
         return FileKind.NOISE
+    if name in LOCKFILES:
+        return FileKind.LOCKFILE if record.changed <= LOCKFILE_REVIEW_LIMIT else FileKind.NOISE
     if name in MANIFESTS or name.endswith(DEPLOY_SUFFIXES) or DEPLOY_NAME.match(name):
         return FileKind.DATA_DEPLOY
     if ".github" in dirs and "workflows" in dirs:
@@ -176,11 +188,14 @@ def classify(record: FileDiff) -> FileKind:
 DELETED_FILE = "deleted.patch"
 
 
-def render(records: List[FileDiff]) -> str:
-    """The diff text a reviewer reads: noise left out, each deleted file collapsed to one marker."""
+def render(records: List[FileDiff], *, with_lockfiles: bool = False) -> str:
+    """The diff text a reviewer reads: noise left out, each deleted file collapsed to one marker.
+
+    Lockfiles are left out too unless `with_lockfiles` is set, which only the data and deploy reviewer's slice does.
+    """
     parts = []
     for record in records:
-        if record.kind is FileKind.NOISE:
+        if not record.in_main_diff and not (with_lockfiles and record.kind is FileKind.LOCKFILE):
             continue
         if record.status is FileStatus.DELETED:
             parts.append(f"diff --git a/{record.path} b/{record.path}\n"
@@ -194,7 +209,7 @@ def render(records: List[FileDiff]) -> str:
 def render_deleted(records: List[FileDiff]) -> str:
     """The full removed content of every deleted file, for the reviewer that traces what still refers to it."""
     return "".join(record.text for record in records
-                   if record.status is FileStatus.DELETED and record.kind is not FileKind.NOISE)
+                   if record.status is FileStatus.DELETED and record.in_main_diff)
 
 
 def review_lines(records: List[FileDiff]) -> int:
@@ -202,17 +217,17 @@ def review_lines(records: List[FileDiff]) -> int:
 
 
 def data_slice(records: List[FileDiff]) -> List[FileDiff]:
-    return [record for record in records if record.kind is FileKind.DATA_DEPLOY]
+    return [record for record in records if record.kind in (FileKind.DATA_DEPLOY, FileKind.LOCKFILE)]
 
 
 def removes_or_renames(records: List[FileDiff]) -> bool:
     return any(record.status in (FileStatus.DELETED, FileStatus.RENAMED) for record in records
-               if record.kind is not FileKind.NOISE)
+               if record.in_main_diff)
 
 
 def chunk(records: List[FileDiff], chunk_lines: int = CHUNK_LINES, max_chunks: int = MAX_CHUNKS) -> List[List[FileDiff]]:
     """Whole files grouped in diff order into at most `max_chunks` groups of about `chunk_lines` changed lines."""
-    reviewable = [record for record in records if record.kind is not FileKind.NOISE]
+    reviewable = [record for record in records if record.in_main_diff]
     total = review_lines(reviewable)
     target = max(chunk_lines, math.ceil(total / max_chunks)) if total else chunk_lines
     groups: List[List[FileDiff]] = []
