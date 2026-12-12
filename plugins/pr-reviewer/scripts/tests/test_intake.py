@@ -156,8 +156,9 @@ class PackTest(IntakeCase):
         self.assertIn("- [resolved] src/app.py:11 @rev: b should be 3", prior)
         self.assertIn("last of 1 replies, @author: done", prior)
 
-    def test_skipped_files_are_listed_as_unreviewed(self):
-        self.assertEqual(self.result["unreviewed"], ["package-lock.json"])
+    def test_a_lockfile_is_reviewed_by_the_data_lens_so_it_is_not_unreviewed(self):
+        self.assertEqual(self.result["unreviewed"], [])
+        self.assertIn("package-lock.json", self.read("data.patch"))
 
     def test_own_pr_is_detected(self):
         self.assertFalse(self.result["own_pr"])
@@ -235,7 +236,7 @@ class IncrementalTest(IntakeCase):
         result = self.prepare()
         self.assertEqual(result["mode"], "incremental")
         self.assertEqual(result["lines"], 1)
-        self.assertEqual(result["unreviewed"], ["package-lock.json"])
+        self.assertEqual(result["unreviewed"], [])
         self.assertNotIn("CREATE TABLE", (self.dirs.run / "review.patch").read_text(encoding="utf-8"))
         self.assertIn("db/migrations/001.sql", json.loads((self.dirs.run / "anchors.json").read_text(encoding="utf-8")))
 

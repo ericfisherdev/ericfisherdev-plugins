@@ -11,7 +11,7 @@ import findings as findings_module  # noqa: E402
 import post as post_module  # noqa: E402
 from clients import CommandError, CommandTimeout, Gh  # noqa: E402
 from fakes import HEAD, FakeRunner  # noqa: E402
-from findings import Anchor, Category, Event, Finding, FindingsError, Severity  # noqa: E402
+from findings import Anchor, Category, Event, Finding, FindingsError, Severity, decide_verdict  # noqa: E402
 from ledger import Dirs, Ledger  # noqa: E402
 from post import SelectionError  # noqa: E402
 
@@ -132,18 +132,18 @@ class FinalizeTest(RunCase):
         self.assertEqual([(f["key"], f["severity"], f["blocking"]) for f in self.stored()["findings"]],
                          [("raise", "major", False), ("quiet", "minor", False)])
 
-    def test_own_pr_and_draft_propose_a_comment(self):
+    def test_own_pr_and_draft_propose_no_review(self):
         self.verified(raw("a"))
         self.update_plan(own_pr=True)
-        self.assertEqual(self.finalize()["proposed_event"], "COMMENT")
+        self.assertTrue(self.finalize()["proposed_event"].startswith("none"))
         self.update_plan(own_pr=False, draft=True)
-        self.assertEqual(self.finalize()["proposed_event"], "COMMENT")
+        self.assertTrue(self.finalize()["proposed_event"].startswith("none"))
 
-    def test_unreviewed_files_cap_a_clean_review_at_comment_but_not_a_change_request(self):
+    def test_unreviewed_files_withhold_a_clean_review_but_not_a_change_request(self):
         self.update_plan(unreviewed=["vendor/lib.php"])
         self.verified(raw("a"))
         result = self.finalize()
-        self.assertEqual(result["proposed_event"], "COMMENT")
+        self.assertTrue(result["proposed_event"].startswith("none"))
         self.assertIn("so this review cannot approve: `vendor/lib.php`", result["markdown"])
         self.verified(raw("bad", severity="major", blocking=True))
         self.write("refuted.json", {"verdicts": [{"key": "bad", "file": "src/app.py", "verdict": "stands", "reason": "held"}]})
@@ -197,22 +197,24 @@ class SelectionTest(unittest.TestCase):
 
 class EventTest(unittest.TestCase):
     def decide(self, blocking, **flags):
-        selected = [Finding("k", "f.py", 1, Severity.MAJOR, blocking, Category.CORRECTNESS, "T", "B")]
-        defaults = {"own_pr": False, "draft": False, "head_moved": False, "comment_only": False}
+        defaults = {"own_pr": False, "draft": False, "head_moved": False}
         defaults.update(flags)
-        return post_module.decide_event(selected, **defaults)
+        return decide_verdict(blocking, **defaults)
 
     def test_follows_the_selection(self):
-        self.assertIs(self.decide(True), Event.REQUEST_CHANGES)
-        self.assertIs(self.decide(False), Event.APPROVE)
+        self.assertIs(self.decide(True).event, Event.REQUEST_CHANGES)
+        self.assertIs(self.decide(False).event, Event.APPROVE)
 
-    def test_unreviewed_files_turn_an_approval_into_a_comment_only(self):
-        self.assertIs(self.decide(False, unreviewed=True), Event.COMMENT)
-        self.assertIs(self.decide(True, unreviewed=True), Event.REQUEST_CHANGES)
+    def test_unreviewed_files_withhold_an_approval_but_not_a_change_request(self):
+        self.assertIsNone(self.decide(False, unreviewed=True).event)
+        self.assertIs(self.decide(True, unreviewed=True).event, Event.REQUEST_CHANGES)
 
-    def test_comment_whenever_a_verdict_would_be_wrong(self):
-        for flag in ("own_pr", "draft", "head_moved", "comment_only"):
-            self.assertIs(self.decide(True, **{flag: True}), Event.COMMENT, flag)
+    def test_no_verdict_is_posted_whenever_one_would_be_wrong(self):
+        for flag in ("own_pr", "draft", "head_moved"):
+            for blocking in (True, False):
+                verdict = self.decide(blocking, **{flag: True})
+                self.assertIsNone(verdict.event, flag)
+                self.assertTrue(verdict.withheld, flag)
 
 
 class PostTest(RunCase):
@@ -258,13 +260,14 @@ class PostTest(RunCase):
         self.assertNotIn("comments", self.payload())
         self.assertIn("No issues found.", self.payload()["body"])
 
-    def test_moved_head_turns_the_review_into_a_comment(self):
+    def test_moved_head_posts_nothing_and_leaves_the_pass_open(self):
         self.gh.routes.clear()
         self.gh.on("-q .headRefOid", "f" * 40 + "\n")
-        self.gh.on("pulls/7/reviews", "https://example.test/review/3\n")
         result = self.post("all")
-        self.assertEqual(result["event"], "COMMENT")
-        self.assertIn("head moved", self.payload()["body"])
+        self.assertEqual((result["outcome"], result["event"], result["posted"]), ("skipped", None, 0))
+        self.assertIn("head moved", result["reason"])
+        self.assertEqual(self.gh.count("pulls/7/reviews"), 0)
+        self.assertIsNone(Ledger.load(self.dirs.ledger).last_closed_sha())
 
     def test_refused_inline_anchors_fall_back_to_the_review_body(self):
         attempts = []
@@ -337,15 +340,27 @@ class PostTest(RunCase):
         self.assertEqual(self.gh.count("pulls/7/reviews"), 0)
         self.assertIsNone(Ledger.load(self.dirs.ledger).last_closed_sha())
 
-    def test_unreviewed_files_are_named_and_not_approved(self):
+    def test_unreviewed_files_withhold_the_approval(self):
+        self.update_plan(unreviewed=["yarn.lock"])
+        result = self.post("none", approve=True)
+        self.assertEqual((result["outcome"], result["event"]), ("skipped", None))
+        self.assertEqual(self.gh.count("pulls/7/reviews"), 0)
+
+    def test_unreviewed_files_are_named_on_a_change_request(self):
         self.update_plan(unreviewed=["yarn.lock"])
         self.gh.on("pulls/7/reviews", "https://example.test/review/5\n")
-        self.assertEqual(self.post("none", approve=True)["event"], "COMMENT")
-        self.assertIn("Not reviewed, so not approved: yarn.lock.", self.payload()["body"])
+        findings = json.loads((self.dirs.run / "findings.json").read_text(encoding="utf-8"))
+        for item in findings["findings"]:
+            item["blocking"] = True
+        (self.dirs.run / "findings.json").write_text(json.dumps(findings), encoding="utf-8")
+        self.assertEqual(self.post("all")["event"], "REQUEST_CHANGES")
+        self.assertIn("Not reviewed: yarn.lock.", self.payload()["body"])
 
-    def test_comment_only_never_approves(self):
-        self.gh.on("pulls/7/reviews", "https://example.test/review/4\n")
-        self.assertEqual(self.post("all", comment_only=True)["event"], "COMMENT")
+    def test_own_pr_and_draft_post_nothing(self):
+        for flag in ("own_pr", "draft"):
+            self.update_plan(**{flag: True})
+            self.assertEqual(self.post("all")["outcome"], "skipped", flag)
+        self.assertEqual(self.gh.count("pulls/7/reviews"), 0)
 
 
 class NoFindingsPostTest(RunCase):

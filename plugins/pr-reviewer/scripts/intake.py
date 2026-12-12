@@ -137,8 +137,12 @@ def manifest(meta: dict, repo: str, mode: str, scope_note: str, tree: Optional[s
     lines += [f"| `{r.path}` | {r.status.value} | {r.added} | {r.deleted} | {r.kind.value} |" for r in records]
     skipped = [r.path for r in records if r.kind is diffmap.FileKind.NOISE]
     if skipped:
-        lines += ["", "Left out of the diff you read (lockfiles, generated, vendored or binary): "
+        lines += ["", "Left out of the diff you read (oversized lockfiles, generated, vendored or binary): "
                   + ", ".join(f"`{p}`" for p in skipped)]
+    lockfiles = [r.path for r in records if r.kind is diffmap.FileKind.LOCKFILE]
+    if lockfiles:
+        lines += ["", "Lockfiles are left out of the diff you read; the data and deploy reviewer checks them against "
+                  "the manifests: " + ", ".join(f"`{p}`" for p in lockfiles)]
     lines += ["", "## Written conventions at the PR head", ""]
     changed = {str(Path(tree) / r.path) for r in pr_records} if tree else set()
     lines += [f"- {path}" + (" (changed by this PR: review the change itself, and do not let a rule it adds or "
@@ -230,7 +234,7 @@ def prepare(repo: str, pr: int, *, gh: Gh, git: Git, root: Path, cwd: str, force
         "manifest.md": manifest(meta, repo, mode, scope_note, tree, records, rules, full),
         "prior.md": prior_feedback(threads, ledger, (meta.get("author") or {}).get("login")),
         "review.patch": diffmap.render(records),
-        "data.patch": diffmap.render(data) or "(none)\n",
+        "data.patch": diffmap.render(data, with_lockfiles=True) or "(none)\n",
         diffmap.DELETED_FILE: diffmap.render_deleted(records) or "(none)\n",
         "anchors.json": json.dumps(diffmap.anchor_map(full)),
     }

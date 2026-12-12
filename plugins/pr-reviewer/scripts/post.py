@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Post the findings the user selected as one GitHub review and close the pass in the ledger.
 
-    post.py owner/name N --select all|none|1,3,5 [--approve] [--comment-only] [--dry-run]
+    post.py owner/name N --select all|none|1,3,5 [--approve] [--dry-run]
 
 The review event follows the selection: REQUEST_CHANGES when a selected finding is blocking,
-APPROVE otherwise, COMMENT on your own PR, on a draft, with --comment-only, or when the PR head
-moved after it was reviewed. With nothing selected nothing is posted unless --approve asks for a
-plain approval. Prints one JSON object whose `outcome` is posted, skipped, no-op or failed.
+APPROVE otherwise. A review is never a bare comment, so on your own PR, on a draft, when the PR head
+moved after it was reviewed, or when files were not reviewed, nothing is posted and the outcome is
+skipped, with a `reason`. With nothing selected nothing is posted unless --approve asks for a plain approval.
+Prints one JSON object whose `outcome` is posted, skipped, no-op or failed.
 """
 
 import argparse
@@ -18,7 +19,7 @@ from typing import List, Optional, Set
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from clients import CommandError, CommandTimeout, Gh  # noqa: E402
-from findings import Anchor, Event, Finding, FindingsError, label, read_json  # noqa: E402
+from findings import Anchor, Event, Finding, FindingsError, decide_verdict, label, read_json  # noqa: E402
 from ledger import Dirs, Disposition, Ledger, LedgerError, state_root  # noqa: E402
 
 
@@ -44,15 +45,6 @@ def parse_selection(text: str, findings: List[Finding]) -> Set[int]:
     return chosen
 
 
-def decide_event(selected: List[Finding], *, own_pr: bool, draft: bool, head_moved: bool, comment_only: bool,
-                 unreviewed: bool = False) -> Event:
-    if own_pr or draft or head_moved or comment_only:
-        return Event.COMMENT
-    if any(f.blocking for f in selected):
-        return Event.REQUEST_CHANGES
-    return Event.COMMENT if unreviewed else Event.APPROVE
-
-
 def comment_body(finding: Finding, with_suggestion: bool) -> str:
     parts = [f"**{label(finding)}** · {finding.category.value}", "", f"**{finding.title}**", "", finding.body]
     if with_suggestion and finding.suggestion:
@@ -71,7 +63,7 @@ def review_body(plan: dict, summary: str, selected: List[Finding], in_body: List
                 notes: List[str]) -> str:
     lines = [summary, ""] if summary else []
     if not selected:
-        lines.append("No issues found." if event is Event.APPROVE else "No comments.")
+        lines.append("No issues found.")
     else:
         blocking = sum(f.blocking for f in selected)
         lines.append(f"**{len(selected)} comment(s)**, {blocking} blocking.")
@@ -117,8 +109,6 @@ def send(gh: Gh, plan: dict, payload_path: Path, summary: str, selected: List[Fi
 
 def note_head_after_post(gh: Gh, plan: dict, event: Event, notes: List[str]) -> None:
     """Say so when a push landed during the POST. The review is already on GitHub, so this never raises."""
-    if event is Event.COMMENT:
-        return
     try:
         moved = gh.pr_head(plan["repo"], plan["pr"]) != plan["head"]
     except CommandError:
@@ -140,7 +130,7 @@ def close_ledger(ledger: Ledger, plan: dict, findings: List[Finding], chosen: Se
     ledger.save()
 
 
-def post(repo: str, pr: int, selection: str, *, gh: Gh, root: Path, approve: bool = False, comment_only: bool = False,
+def post(repo: str, pr: int, selection: str, *, gh: Gh, root: Path, approve: bool = False,
          dry_run: bool = False) -> dict:
     """Raises FindingsError, SelectionError, LedgerError or CommandError; nothing is recorded when posting fails."""
     dirs = Dirs(root, repo, pr)
@@ -158,13 +148,16 @@ def post(repo: str, pr: int, selection: str, *, gh: Gh, root: Path, approve: boo
 
     notes: List[str] = []
     head_moved = gh.pr_head(repo, pr) != plan["head"]
-    if head_moved:
-        notes.append("The PR head moved after this review, so it is a comment, not a verdict on the new commits.")
     unreviewed = list(plan.get("unreviewed") or [])
+    verdict = decide_verdict(any(f.blocking for f in selected), own_pr=plan.get("own_pr", False),
+                             draft=plan.get("draft", False), head_moved=head_moved, unreviewed=bool(unreviewed))
+    event = verdict.event
+    if event is None:
+        # Nothing is recorded: the pass stays open, so the next review covers the same range again.
+        return {"status": "ok", "outcome": "skipped", "posted": 0, "event": None, "url": None,
+                "reason": verdict.withheld}
     if unreviewed:
-        notes.append(f"Not reviewed, so not approved: {', '.join(unreviewed)}.")
-    event = decide_event(selected, own_pr=plan.get("own_pr", False), draft=plan.get("draft", False),
-                         head_moved=head_moved, comment_only=comment_only, unreviewed=bool(unreviewed))
+        notes.append(f"Not reviewed: {', '.join(unreviewed)}.")
     summary = str(stored.get("summary") or "")
     if dry_run:
         return {"status": "ok", "outcome": "skipped", "dry_run": True, "event": event.value,
@@ -183,12 +176,11 @@ def main(argv=None) -> int:
     parser.add_argument("pr", type=int)
     parser.add_argument("--select", required=True, help="all, none, or finding numbers such as 1,3,5")
     parser.add_argument("--approve", action="store_true", help="with nothing selected, post a plain approval")
-    parser.add_argument("--comment-only", action="store_true", help="never approve or request changes")
     parser.add_argument("--dry-run", action="store_true", help="print the payload and post nothing")
     args = parser.parse_args(argv)
     try:
         result = post(args.repo, args.pr, args.select, gh=Gh(), root=state_root(), approve=args.approve,
-                      comment_only=args.comment_only, dry_run=args.dry_run)
+                      dry_run=args.dry_run)
     except (FindingsError, SelectionError, LedgerError, CommandError) as exc:
         print(json.dumps({"status": "error", "outcome": "failed", "error": str(exc)}))
         return 1

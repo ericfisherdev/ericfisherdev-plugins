@@ -51,8 +51,22 @@ class ClassifyTest(unittest.TestCase):
         return diffmap.classify(FileDiff(path=path))
 
     def test_noise(self):
-        for path in ("package-lock.json", "sub/Cargo.lock", "vendor/x/y.php", "web/app.min.js", "node_modules/a/b.js"):
+        for path in ("vendor/x/y.php", "web/app.min.js", "node_modules/a/b.js"):
             self.assertIs(self.kind(path), FileKind.NOISE, path)
+
+    def test_lockfile_is_its_own_kind_and_not_in_the_main_diff(self):
+        for path in ("package-lock.json", "sub/Cargo.lock"):
+            record = FileDiff(path=path, added=5, text="diff --git a/x b/x\n+dep\n")
+            self.assertIs(record.kind, FileKind.LOCKFILE, path)
+            self.assertEqual(record.review_lines, 0)
+            self.assertEqual(diffmap.render([record]), "")
+            self.assertEqual(diffmap.render([record], with_lockfiles=True), record.text)
+            self.assertEqual(diffmap.data_slice([record]), [record])
+
+    def test_oversized_lockfile_is_noise(self):
+        record = FileDiff(path="Cargo.lock", added=diffmap.LOCKFILE_REVIEW_LIMIT + 1)
+        self.assertIs(record.kind, FileKind.NOISE)
+        self.assertEqual(diffmap.data_slice([record]), [])
 
     def test_data_deploy(self):
         for path in ("db/migrations/001.sql", "Dockerfile", "docker-compose.yml", ".env.example", "package.json",
@@ -82,7 +96,7 @@ class RenderTest(unittest.TestCase):
         self.assertEqual(diffmap.review_lines(self.records), 4 + 2 + 1 + 0 + 2)
 
     def test_data_slice_and_removal_flag(self):
-        self.assertEqual([r.path for r in diffmap.data_slice(self.records)], ["db/migrations/001.sql"])
+        self.assertEqual([r.path for r in diffmap.data_slice(self.records)], ["db/migrations/001.sql", "package-lock.json"])
         self.assertTrue(diffmap.removes_or_renames(self.records))
         self.assertFalse(diffmap.removes_or_renames(self.records[:2]))
 

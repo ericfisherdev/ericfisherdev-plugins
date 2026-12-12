@@ -1,7 +1,7 @@
 ---
 name: review
 description: 'Review a GitHub pull request with two independent reviewers, size-gated lenses and a verification pass, then post the findings you select as one review'
-argument-hint: 'owner/name PR [--auto] [--full] [--comment-only] [--dry-run]'
+argument-hint: 'owner/name PR [--auto] [--full] [--dry-run]'
 ---
 
 # PR Review
@@ -18,7 +18,6 @@ Parse `$ARGUMENTS`:
 - **PR** (required): the pull request number.
 - **--auto**: post every verified finding without asking, and approve when there are none. Without it you ask once, at Step 5.
 - **--full**: ignore earlier passes and review the whole PR again.
-- **--comment-only**: never approve or request changes; post as a plain comment review.
 - **--dry-run**: run the whole review, show the findings and the payload that would be posted, and post nothing.
 
 If the repository or the number is missing, say what the command needs and stop. Ask the user nothing before Step 5: an early question stalls an unattended session.
@@ -71,9 +70,9 @@ Then decide the selection:
 python3 "{SCRIPTS}/post.py" {owner/name} {pr} --select {all|none|1,3,5}
 ```
 
-Add `--approve` for a plain approval with nothing selected (and always under `--auto`), `--comment-only` and `--dry-run` when the user gave them. The script picks the event from the selection (request changes when a selected finding is blocking, approve otherwise, comment on your own PR, on a draft, when the head moved since the review, or when the diff has files that were not reviewed), anchors each comment, posts one review, and records every finding as posted or declined in the ledger.
+Add `--approve` for a plain approval with nothing selected (and always under `--auto`), and `--dry-run` when the user gave it. The script picks the event from the selection (request changes when a selected finding is blocking, approve otherwise) and never posts a bare comment: on your own PR, on a draft, when the head moved since the review, or when the diff has files that were not reviewed, it posts nothing and reports `"outcome": "skipped"` with a `reason`. It anchors each comment, posts one review, and records every finding as posted or declined in the ledger.
 
-It prints `{"status", "outcome", "event", "url", "posted", "notes"}`. Tell the user the event, the number of comments, the URL and any note. Under `--dry-run`, show the payload's event and say nothing was posted. On `"status": "error"` show the error; the outcome is `failed`.
+It prints `{"status", "outcome", "event", "url", "posted", "notes"}`. When the result has a `reason`, say nothing was posted and give it. Otherwise tell the user the event, the number of comments, the URL and any note. Under `--dry-run`, show the payload's event and say nothing was posted. On `"status": "error"` show the error; the outcome is `failed`.
 
 ## Step 7 - Clean up and report
 
