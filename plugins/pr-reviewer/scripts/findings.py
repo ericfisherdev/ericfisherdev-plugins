@@ -203,8 +203,7 @@ def place(finding: Finding, anchors: Dict[str, List[List[int]]]) -> None:
     finding.start_line = None
 
 
-def decide_verdict(blocking: bool, *, own_pr: bool, draft: bool, head_moved: bool = False,
-                   unreviewed: bool = False) -> Verdict:
+def decide_verdict(blocking: bool, *, own_pr: bool, draft: bool, unreviewed: bool = False) -> Verdict:
     """A review is a change request or an approval, never a bare comment, so anything else is withheld.
 
     An approval never covers files nobody read, so skipped files withhold a clean review.
@@ -213,8 +212,6 @@ def decide_verdict(blocking: bool, *, own_pr: bool, draft: bool, head_moved: boo
         return Verdict(None, "your own PR: GitHub allows no approval or change request on it")
     if draft:
         return Verdict(None, "a draft: not ready for a verdict")
-    if head_moved:
-        return Verdict(None, "the PR head moved after this review; the new commits need their own review")
     if blocking:
         return Verdict(Event.REQUEST_CHANGES)
     if unreviewed:

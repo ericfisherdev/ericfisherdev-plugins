@@ -4,9 +4,15 @@
     post.py owner/name N --select all|none|1,3,5 [--approve] [--dry-run]
 
 The review event follows the selection: REQUEST_CHANGES when a selected finding is blocking,
-APPROVE otherwise. A review is never a bare comment, so on your own PR, on a draft, when the PR head
-moved after it was reviewed, or when files were not reviewed, nothing is posted and the outcome is
-skipped, with a `reason`. With nothing selected nothing is posted unless --approve asks for a plain approval.
+APPROVE otherwise. A review is never a bare comment, so on your own PR, on a draft, when the PR is
+no longer open, or when files were not reviewed, nothing is posted and the outcome is skipped, with a
+`reason`. With nothing selected nothing is posted unless --approve asks for a plain approval.
+
+When commits were pushed while the PR was being reviewed, the findings whose lines those commits left
+untouched are posted at the reviewed head under the rules above, the rest are dropped as stale, and the
+result carries `"head_moved": true`: the caller reviews again, which covers only the pushed commits.
+A plain approval is not posted for a head that is already out of date; the next pass approves the new head.
+
 Prints one JSON object whose `outcome` is posted, skipped, no-op or failed.
 """
 
@@ -14,11 +20,13 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import List, Optional, Set
+from typing import List, Optional, Set, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from clients import CommandError, CommandTimeout, Gh  # noqa: E402
+import diffmap  # noqa: E402
+from drift import split_by_drift  # noqa: E402
 from findings import Anchor, Event, Finding, FindingsError, decide_verdict, label, read_json  # noqa: E402
 from ledger import Dirs, Disposition, Ledger, LedgerError, state_root  # noqa: E402
 
@@ -107,23 +115,43 @@ def send(gh: Gh, plan: dict, payload_path: Path, summary: str, selected: List[Fi
             raise CommandError(f"{first}; retry without inline comments also failed: {second}") from None
 
 
-def note_head_after_post(gh: Gh, plan: dict, event: Event, notes: List[str]) -> None:
-    """Say so when a push landed during the POST. The review is already on GitHub, so this never raises."""
+def note_head_after_post(gh: Gh, plan: dict, event: Event, notes: List[str]) -> bool:
+    """Whether a push landed during the POST. The review is already on GitHub, so this never raises."""
     try:
         moved = gh.pr_head(plan["repo"], plan["pr"]) != plan["head"]
     except CommandError:
         notes.append("Could not re-read the PR head after posting, so a push during the POST cannot be ruled out.")
-        return
+        return False
     if moved:
         notes.append(f"The PR head moved while the review was being posted; the {event.value} applies to "
                      f"{plan['head'][:9]}, not to the new commits.")
+    return moved
+
+
+def split_selected_by_drift(gh: Gh, plan: dict, selected: List[Finding]) -> Optional[Tuple[List[Finding], List[Finding]]]:
+    """(standing, stale) for the commits pushed since the review, or None when they cannot be diffed.
+
+    None is a force push (the reviewed head is no longer an ancestor) or a diff GitHub will not serve.
+    """
+    head = plan["head"]
+    try:
+        current = gh.pr_head(plan["repo"], plan["pr"])
+        if gh.compare_status(plan["repo"], head, current) != "ahead":
+            return None
+        pushed = diffmap.parse_diff(gh.compare_diff(plan["repo"], head, current))
+    except CommandError:
+        return None
+    return split_by_drift(selected, pushed)
 
 
 def close_ledger(ledger: Ledger, plan: dict, findings: List[Finding], chosen: Set[int], event: Optional[Event],
-                 url: Optional[str]) -> None:
+                 url: Optional[str], stale: Set[int] = frozenset()) -> None:
     for finding in findings:
         if finding.number in chosen:
             ledger.set_disposition(finding.ledger_key, Disposition.POSTED, f"posted in {url}")
+        elif finding.number in stale:
+            ledger.set_disposition(finding.ledger_key, Disposition.DROPPED,
+                                   "commits pushed during the review changed the code it points at")
         else:
             ledger.set_disposition(finding.ledger_key, Disposition.DECLINED, "the reviewer chose not to post it")
     ledger.close_pass(plan["head"], posted=len(chosen), verdict=event.value if event else None, review_url=url)
@@ -141,16 +169,35 @@ def post(repo: str, pr: int, selection: str, *, gh: Gh, root: Path, approve: boo
     selected = [f for f in findings if f.number in chosen]
     ledger = Ledger.load(dirs.ledger)
 
-    if not selected and not approve:
-        if not dry_run:
-            close_ledger(ledger, plan, findings, chosen, None, None)
-        return {"status": "ok", "outcome": "skipped" if findings else "no-op", "posted": 0, "event": None, "url": None}
-
+    state, head = gh.pr_status(repo, pr)
+    if state != "OPEN":
+        return {"status": "ok", "outcome": "skipped", "posted": 0, "event": None, "url": None,
+                "reason": f"the PR is {state.lower()}"}
+    head_moved = head != plan["head"]
     notes: List[str] = []
-    head_moved = gh.pr_head(repo, pr) != plan["head"]
+    stale: List[Finding] = []
+    if head_moved:
+        drift = split_selected_by_drift(gh, plan, selected)
+        if drift is None:
+            # Nothing is recorded: the pass stays open, so the next review covers the same range at the new head.
+            return {"status": "ok", "outcome": "no-op", "posted": 0, "event": None, "url": None, "head_moved": True,
+                    "reason": "the PR head was rewritten during the review; it needs a review of the new head"}
+        selected, stale = drift
+        notes.append(f"The PR head moved during the review. {len(selected)} finding(s) still apply to "
+                     f"{plan['head'][:9]}; {len(stale)} point at code the new commits changed and are left to the "
+                     "next pass.")
+    posting = {f.number for f in selected}
+    dropped = {f.number for f in stale}
+
+    if not selected and (not approve or head_moved):
+        if not dry_run:
+            close_ledger(ledger, plan, findings, posting, None, None, dropped)
+        return {"status": "ok", "outcome": "skipped" if findings else "no-op", "posted": 0, "event": None,
+                "url": None, "head_moved": head_moved}
+
     unreviewed = list(plan.get("unreviewed") or [])
     verdict = decide_verdict(any(f.blocking for f in selected), own_pr=plan.get("own_pr", False),
-                             draft=plan.get("draft", False), head_moved=head_moved, unreviewed=bool(unreviewed))
+                             draft=plan.get("draft", False), unreviewed=bool(unreviewed))
     event = verdict.event
     if event is None:
         # Nothing is recorded: the pass stays open, so the next review covers the same range again.
@@ -161,13 +208,13 @@ def post(repo: str, pr: int, selection: str, *, gh: Gh, root: Path, approve: boo
     summary = str(stored.get("summary") or "")
     if dry_run:
         return {"status": "ok", "outcome": "skipped", "dry_run": True, "event": event.value,
-                "payload": build_payload(plan, summary, selected, event, notes)}
+                "head_moved": head_moved, "payload": build_payload(plan, summary, selected, event, notes)}
     url = send(gh, plan, dirs.run / "review.json", summary, selected, event, notes)
     # GitHub has no conditional review create, so a push during the POST can only be detected afterwards.
-    note_head_after_post(gh, plan, event, notes)
-    close_ledger(ledger, plan, findings, chosen, event, url)
+    moved_during_post = False if head_moved else note_head_after_post(gh, plan, event, notes)
+    close_ledger(ledger, plan, findings, posting, event, url, dropped)
     return {"status": "ok", "outcome": "posted", "posted": len(selected), "event": event.value, "url": url,
-            "notes": notes}
+            "head_moved": head_moved or moved_during_post, "notes": notes}
 
 
 def main(argv=None) -> int:

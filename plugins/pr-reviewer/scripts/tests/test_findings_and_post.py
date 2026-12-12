@@ -17,6 +17,21 @@ from post import SelectionError  # noqa: E402
 
 REPO = "octo/app"
 NOW = "2026-01-01T00:00:00+00:00"
+NEW_HEAD = "b" * 40
+
+
+def push_diff(path, old_start, old_count, new_count):
+    removed = "".join(f"-old {i}\n" for i in range(old_count))
+    added = "".join(f"+new {i}\n" for i in range(new_count))
+    return (f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+            f"@@ -{old_start},{old_count} +{old_start},{new_count} @@\n{removed}{added}")
+
+
+# The findings sit on src/app.py lines 11, 30 and 41-42.
+PUSH_AWAY_FROM_FINDINGS = push_diff("src/app.py", 100, 2, 2) + push_diff("src/other.py", 11, 1, 1)
+PUSH_OVER_THE_INLINE_FINDING = push_diff("src/app.py", 11, 1, 2)
+PUSH_OVER_EVERY_FINDING = push_diff("src/app.py", 11, 1, 1) + push_diff("src/app.py", 30, 1, 1)[len("diff --git a/src/app.py b/src/app.py\n--- a/src/app.py\n+++ b/src/app.py\n"):] \
+    + push_diff("src/app.py", 41, 2, 2)[len("diff --git a/src/app.py b/src/app.py\n--- a/src/app.py\n+++ b/src/app.py\n"):]
 
 
 def raw(key, file="src/app.py", line=11, severity="minor", blocking=False, category="correctness", **extra):
@@ -197,7 +212,7 @@ class SelectionTest(unittest.TestCase):
 
 class EventTest(unittest.TestCase):
     def decide(self, blocking, **flags):
-        defaults = {"own_pr": False, "draft": False, "head_moved": False}
+        defaults = {"own_pr": False, "draft": False}
         defaults.update(flags)
         return decide_verdict(blocking, **defaults)
 
@@ -210,7 +225,7 @@ class EventTest(unittest.TestCase):
         self.assertIs(self.decide(True, unreviewed=True).event, Event.REQUEST_CHANGES)
 
     def test_no_verdict_is_posted_whenever_one_would_be_wrong(self):
-        for flag in ("own_pr", "draft", "head_moved"):
+        for flag in ("own_pr", "draft"):
             for blocking in (True, False):
                 verdict = self.decide(blocking, **{flag: True})
                 self.assertIsNone(verdict.event, flag)
@@ -223,6 +238,7 @@ class PostTest(RunCase):
         self.verified(raw("inline", line=11, suggestion="    b = 4\n"), raw("body", line=30),
                       raw("range", severity="nit", category="style", line=42, start_line=41))
         self.finalize()
+        self.gh.on("state,headRefOid", f"OPEN {HEAD}\n")
         self.gh.on("-q .headRefOid", HEAD + "\n")
 
     def test_posts_selected_findings_as_one_approving_review(self):
@@ -250,7 +266,7 @@ class PostTest(RunCase):
     def test_none_posts_nothing_and_closes_the_pass(self):
         result = self.post("none")
         self.assertEqual((result["outcome"], result["posted"]), ("skipped", 0))
-        self.assertEqual(self.gh.calls, [])
+        self.assertEqual(self.gh.count("pulls/7/reviews"), 0)
         self.assertEqual(Ledger.load(self.dirs.ledger).last_closed_sha(), HEAD)
 
     def test_none_with_approve_posts_a_plain_approval(self):
@@ -260,12 +276,75 @@ class PostTest(RunCase):
         self.assertNotIn("comments", self.payload())
         self.assertIn("No issues found.", self.payload()["body"])
 
-    def test_moved_head_posts_nothing_and_leaves_the_pass_open(self):
+    def move_head(self, compare_status="ahead", pushed_diff=None, compare_rc=0):
+        """The PR head is `NEW_HEAD` now; `pushed_diff` is what GitHub returns for HEAD...NEW_HEAD."""
         self.gh.routes.clear()
-        self.gh.on("-q .headRefOid", "f" * 40 + "\n")
+        self.gh.on("state,headRefOid", f"OPEN {NEW_HEAD}\n")
+        self.gh.on("-q .headRefOid", NEW_HEAD + "\n")
+        self.gh.on(["compare", "--jq"], compare_status + "\n", rc=compare_rc)
+        self.gh.on(["compare", "diff"], pushed_diff or "", rc=compare_rc)
+        self.gh.on("pulls/7/reviews", "https://example.test/review/9\n")
+
+    def test_a_push_that_leaves_every_finding_untouched_still_posts_them_and_asks_for_another_pass(self):
+        self.move_head(pushed_diff=PUSH_AWAY_FROM_FINDINGS)
         result = self.post("all")
-        self.assertEqual((result["outcome"], result["event"], result["posted"]), ("skipped", None, 0))
-        self.assertIn("head moved", result["reason"])
+        self.assertEqual((result["outcome"], result["event"], result["posted"]), ("posted", "APPROVE", 3))
+        self.assertTrue(result["head_moved"])
+        self.assertEqual(self.payload()["commit_id"], HEAD)
+        ledger = Ledger.load(self.dirs.ledger)
+        self.assertEqual({f["disposition"] for f in ledger.findings.values()}, {"posted"})
+        self.assertEqual(ledger.last_closed_sha(), HEAD)
+
+    def test_findings_on_lines_the_push_changed_are_dropped_not_posted(self):
+        self.move_head(pushed_diff=PUSH_OVER_THE_INLINE_FINDING)
+        result = self.post("all")
+        self.assertEqual((result["outcome"], result["posted"], result["head_moved"]), ("posted", 2, True))
+        self.assertEqual([c["line"] for c in self.payload()["comments"]], [42])
+        self.assertTrue(any("1 point at code the new commits changed" in note for note in result["notes"]))
+        dispositions = sorted(f["disposition"] for f in Ledger.load(self.dirs.ledger).findings.values())
+        self.assertEqual(dispositions, ["dropped", "posted", "posted"])
+
+    def test_a_blocking_finding_that_still_stands_requests_changes_on_the_reviewed_head(self):
+        findings = json.loads((self.dirs.run / "findings.json").read_text(encoding="utf-8"))
+        findings["findings"][0]["blocking"] = True
+        (self.dirs.run / "findings.json").write_text(json.dumps(findings), encoding="utf-8")
+        self.move_head(pushed_diff=PUSH_AWAY_FROM_FINDINGS)
+        self.assertEqual(self.post("all")["event"], "REQUEST_CHANGES")
+
+    def test_no_stale_approval_is_posted_for_a_head_that_has_moved_on(self):
+        self.move_head(pushed_diff=PUSH_OVER_EVERY_FINDING)
+        result = self.post("all")
+        self.assertEqual((result["outcome"], result["posted"], result["head_moved"]), ("skipped", 0, True))
+        self.assertEqual(self.gh.count("pulls/7/reviews"), 0)
+        ledger = Ledger.load(self.dirs.ledger)
+        self.assertEqual({f["disposition"] for f in ledger.findings.values()}, {"dropped"})
+        self.assertEqual(ledger.last_closed_sha(), HEAD)
+
+    def test_a_plain_approval_is_not_posted_for_a_head_that_has_moved_on(self):
+        self.move_head(pushed_diff=PUSH_AWAY_FROM_FINDINGS)
+        result = self.post("none", approve=True)
+        self.assertEqual((result["outcome"], result["head_moved"]), ("skipped", True))
+        self.assertEqual(self.gh.count("pulls/7/reviews"), 0)
+
+    def test_a_rewritten_head_posts_nothing_and_leaves_the_pass_open_for_a_review_of_the_new_head(self):
+        self.move_head(compare_status="diverged")
+        result = self.post("all")
+        self.assertEqual((result["outcome"], result["posted"], result["head_moved"]), ("no-op", 0, True))
+        self.assertEqual(self.gh.count("pulls/7/reviews"), 0)
+        self.assertIsNone(Ledger.load(self.dirs.ledger).last_closed_sha())
+
+    def test_a_compare_github_will_not_serve_is_treated_like_a_rewritten_head(self):
+        self.move_head(compare_rc=1)
+        result = self.post("all")
+        self.assertEqual((result["outcome"], result["head_moved"]), ("no-op", True))
+        self.assertIsNone(Ledger.load(self.dirs.ledger).last_closed_sha())
+
+    def test_a_merged_or_closed_pr_is_the_only_skip_and_leaves_the_pass_open(self):
+        for state in ("MERGED", "CLOSED"):
+            self.gh.routes.clear()
+            self.gh.on("state,headRefOid", f"{state} {NEW_HEAD}\n")
+            result = self.post("all")
+            self.assertEqual((result["outcome"], result["reason"]), ("skipped", f"the PR is {state.lower()}"))
         self.assertEqual(self.gh.count("pulls/7/reviews"), 0)
         self.assertIsNone(Ledger.load(self.dirs.ledger).last_closed_sha())
 
@@ -274,6 +353,8 @@ class PostTest(RunCase):
 
         def runner(argv, cwd=None):
             joined = " ".join(argv)
+            if "state,headRefOid" in joined:
+                return 0, f"OPEN {HEAD}\n", ""
             if "headRefOid" in joined:
                 return 0, HEAD + "\n", ""
             attempts.append(self.payload())
@@ -289,6 +370,8 @@ class PostTest(RunCase):
         posts = []
 
         def runner(argv, cwd=None):
+            if "state,headRefOid" in " ".join(argv):
+                return 0, f"OPEN {HEAD}\n", ""
             if "headRefOid" in " ".join(argv):
                 return 0, HEAD + "\n", ""
             posts.append(argv)
@@ -300,24 +383,29 @@ class PostTest(RunCase):
         self.assertIsNone(Ledger.load(self.dirs.ledger).last_closed_sha())
 
     def test_head_moving_during_the_post_is_reported(self):
-        heads = [HEAD, "f" * 40]
+        heads = ["f" * 40]
 
         def runner(argv, cwd=None):
+            if "state,headRefOid" in " ".join(argv):
+                return 0, f"OPEN {HEAD}\n", ""
             if "headRefOid" in " ".join(argv):
                 return 0, heads.pop(0) + "\n", ""
             return 0, "https://example.test/r\n", ""
 
         result = post_module.post(REPO, 7, "all", gh=Gh(runner), root=self.root)
         self.assertEqual(result["event"], "APPROVE")
+        self.assertTrue(result["head_moved"])
         self.assertTrue(any("moved while the review was being posted" in note for note in result["notes"]))
 
     def test_a_failed_head_lookup_after_posting_still_closes_the_pass(self):
         lookups = []
 
         def runner(argv, cwd=None):
+            if "state,headRefOid" in " ".join(argv):
+                return 0, f"OPEN {HEAD}\n", ""
             if "headRefOid" in " ".join(argv):
                 lookups.append(argv)
-                return (0, HEAD + "\n", "") if len(lookups) == 1 else (1, "", "HTTP 502")
+                return 1, "", "HTTP 502"
             return 0, "https://example.test/r\n", ""
 
         result = post_module.post(REPO, 7, "all", gh=Gh(runner), root=self.root)
@@ -367,6 +455,7 @@ class NoFindingsPostTest(RunCase):
     def test_nothing_found_and_nothing_posted_is_a_no_op(self):
         self.verified()
         self.finalize()
+        self.gh.on("state,headRefOid", f"OPEN {HEAD}\n")
         self.assertEqual(self.post("none")["outcome"], "no-op")
 
 
