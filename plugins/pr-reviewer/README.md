@@ -73,7 +73,8 @@ The design follows a benchmark of three earlier review toolkits on the same set 
 |---|---|
 | A selected finding is blocking | `REQUEST_CHANGES` |
 | Nothing selected is blocking | `APPROVE`, with any non-blocking findings as comments |
-| Your own PR, a draft, the PR head moved after the review, or the diff has files that were not reviewed (generated, vendored, binary, or a lockfile over 2000 changed lines) | nothing is posted; the outcome is `skipped` with the reason |
+| Your own PR, a draft, a PR that is no longer open, or the diff has files that were not reviewed (generated, vendored, binary, or a lockfile over 2000 changed lines) | nothing is posted; the outcome is `skipped` with the reason |
+| Commits were pushed while the review ran | the findings whose lines the push left untouched are posted at the reviewed head under the rules above; the others are dropped as stale. The review then runs again over the pushed commits, and repeats until the head stops moving. A force push is not diffable, so nothing is posted and the new head is reviewed in full |
 | Nothing selected | nothing is posted, unless you choose a plain approval |
 
 A review is never a bare comment: it is a change request or an approval, so a bare `COMMENT` that sets no review decision is not posted.

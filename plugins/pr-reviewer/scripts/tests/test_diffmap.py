@@ -121,3 +121,18 @@ class ChunkTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OldSideChangesTest(unittest.TestCase):
+    def positions(self, diff_text):
+        record = diffmap.parse_diff(diff_text)[0]
+        return record.old_removed_lines, record.old_insertions
+
+    def test_a_replaced_line_and_a_later_insertion_are_placed_on_the_old_side(self):
+        text = ("diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -10,4 +10,4 @@\n keep\n-gone\n+kept\n keep\n"
+                "@@ -40,2 +40,3 @@\n keep\n+added\n keep\n")
+        self.assertEqual(self.positions(text), ([11], [12, 41]))
+
+    def test_context_lines_are_not_changes(self):
+        text = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -5,3 +5,3 @@\n one\n-two\n+TWO\n three\n"
+        self.assertEqual(self.positions(text), ([6], [7]))

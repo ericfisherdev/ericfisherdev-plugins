@@ -6,7 +6,7 @@ Both take an injectable runner so the unit tests never touch GitHub or a real re
 import json
 import re
 import subprocess
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 TIMEOUT_SECONDS = 120
 PR_FIELDS = ("number,title,body,author,state,isDraft,baseRefName,headRefName,headRefOid,"
@@ -59,6 +59,21 @@ class Gh:
 
     def pr_head(self, repo: str, pr: int) -> str:
         return self._run(["pr", "view", str(pr), "-R", repo, "--json", "headRefOid", "-q", ".headRefOid"]).strip()
+
+    def pr_status(self, repo: str, pr: int) -> Tuple[str, str]:
+        """(state, head sha): state is OPEN, CLOSED or MERGED."""
+        out = self._run(["pr", "view", str(pr), "-R", repo, "--json", "state,headRefOid",
+                         "-q", '.state + " " + .headRefOid'])
+        state, head = out.split()
+        return state, head
+
+    def compare_status(self, repo: str, old: str, new: str) -> str:
+        """`ahead` when `old` is an ancestor of `new`; `diverged` or `behind` after a force push."""
+        return self._run(["api", f"repos/{repo}/compare/{old}...{new}", "--jq", ".status"]).strip()
+
+    def compare_diff(self, repo: str, old: str, new: str) -> str:
+        """The unified diff from `old` to `new`. Only the change since `old` when it is an ancestor of `new`."""
+        return self._run(["api", "-H", "Accept: application/vnd.github.diff", f"repos/{repo}/compare/{old}...{new}"])
 
     def pr_diff(self, repo: str, pr: int) -> str:
         return self._run(["pr", "diff", str(pr), "-R", repo])

@@ -12,7 +12,7 @@ from pathlib import PurePosixPath
 from typing import Dict, List, Optional, Tuple
 
 FILE_HEADER = re.compile(r"^diff --git a/(.+?) b/(.+)$")
-HUNK_HEADER = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
 # Changed lines one chunk of a very large diff may hold, and how many chunks a review may fan out to.
 CHUNK_LINES = 800
@@ -77,6 +77,9 @@ class FileDiff:
     deleted: int = 0
     hunks: List[Hunk] = field(default_factory=list)
     added_lines: List[int] = field(default_factory=list)
+    # Old-side positions: each removed line, and the line each added line lands before.
+    old_removed_lines: List[int] = field(default_factory=list)
+    old_insertions: List[int] = field(default_factory=list)
     text: str = ""
 
     @property
@@ -105,6 +108,7 @@ def parse_diff(text: str) -> List[FileDiff]:
     current: Optional[FileDiff] = None
     section: List[str] = []
     new_line = 0
+    old_line = 0
     in_hunk = False
 
     def close():
@@ -125,12 +129,14 @@ def parse_diff(text: str) -> List[FileDiff]:
         section.append(line)
         hunk = HUNK_HEADER.match(line)
         if hunk:
-            new_line = int(hunk.group(1))
-            count = int(hunk.group(2)) if hunk.group(2) is not None else 1
+            old_line = int(hunk.group(1))
+            new_line = int(hunk.group(2))
+            count = int(hunk.group(3)) if hunk.group(3) is not None else 1
             if count > 0:
                 current.hunks.append(Hunk(new_line, count))
             in_hunk = True
         elif in_hunk:
+            old_line = _consume_old_side(current, line, old_line)
             new_line = _consume_body_line(current, line, new_line)
         else:
             _consume_meta_line(current, line)
@@ -153,6 +159,18 @@ def _consume_meta_line(record: FileDiff, line: str) -> None:
         record.path = line[len("rename to "):]
     elif line.startswith("Binary files ") or line.startswith("GIT binary patch"):
         record.binary = True
+
+
+def _consume_old_side(record: FileDiff, line: str, old_line: int) -> int:
+    if line.startswith("+"):
+        record.old_insertions.append(old_line)
+        return old_line
+    if line.startswith("-"):
+        record.old_removed_lines.append(old_line)
+        return old_line + 1
+    if line.startswith("\\"):
+        return old_line
+    return old_line + 1
 
 
 def _consume_body_line(record: FileDiff, line: str, new_line: int) -> int:

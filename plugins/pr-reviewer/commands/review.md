@@ -70,9 +70,11 @@ Then decide the selection:
 python3 "{SCRIPTS}/post.py" {owner/name} {pr} --select {all|none|1,3,5}
 ```
 
-Add `--approve` for a plain approval with nothing selected (and always under `--auto`), and `--dry-run` when the user gave it. The script picks the event from the selection (request changes when a selected finding is blocking, approve otherwise) and never posts a bare comment: on your own PR, on a draft, when the head moved since the review, or when the diff has files that were not reviewed, it posts nothing and reports `"outcome": "skipped"` with a `reason`. It anchors each comment, posts one review, and records every finding as posted or declined in the ledger.
+Add `--approve` for a plain approval with nothing selected (and always under `--auto`), and `--dry-run` when the user gave it. The script picks the event from the selection (request changes when a selected finding is blocking, approve otherwise) and never posts a bare comment: on your own PR, on a draft, when the PR is no longer open, or when the diff has files that were not reviewed, it posts nothing and reports `"outcome": "skipped"` with a `reason`. It anchors each comment, posts one review, and records every finding as posted or declined in the ledger.
 
-It prints `{"status", "outcome", "event", "url", "posted", "notes"}`. When the result has a `reason`, say nothing was posted and give it. Otherwise tell the user the event, the number of comments, the URL and any note. Under `--dry-run`, show the payload's event and say nothing was posted. On `"status": "error"` show the error; the outcome is `failed`.
+It prints `{"status", "outcome", "event", "url", "posted", "head_moved", "notes"}`. When the result has a `reason`, say nothing was posted and give it. Otherwise tell the user the event, the number of comments, the URL and any note. Under `--dry-run`, show the payload's event and say nothing was posted. On `"status": "error"` show the error; the outcome is `failed`.
+
+If the result has `"head_moved": true`, commits were pushed while you were reviewing. The script has already posted the findings that still apply to the reviewed head (under the rules above), dropped the ones whose code the push changed, and closed the pass at the reviewed head. Tell the user in one line, run Step 7's cleanup, and **start again at Step 1** with the same arguments except `--full`, which is dropped: intake now covers only the pushed commits, and the verifier re-raises a dropped finding if its code is still wrong. Repeat for as long as a round reports `head_moved`. The loop ends when a round's result has no `head_moved`, or when Step 1 stops with `no-op` (nothing new, or the PR is merged or closed). A PR whose head was rewritten (force push) is reported as `no-op` with `head_moved`: nothing was recorded, so Step 1 reviews the new head in full.
 
 ## Step 7 - Clean up and report
 
@@ -82,7 +84,7 @@ python3 "{SCRIPTS}/intake.py" cleanup {owner/name} {pr}
 
 Run it whenever Step 1 printed `ready`, whatever happened after. It removes the throwaway worktree if one was created and nothing else.
 
-End with one line: `Outcome: {posted|skipped|no-op|failed}`, taken from the script that decided it (`post.py`'s `outcome`, or Step 1's on a stop). If this session was started with instructions to report an outcome by running a command, as review-watcher sessions are, run that command now with this outcome and the PR head sha from the plan, exactly once.
+End with one line: `Outcome: {posted|skipped|no-op|failed}`, taken from the script that decided it (`post.py`'s `outcome`, or Step 1's on a stop). After several rounds, `posted` if any round posted, otherwise the last round's. Report once, after the last round, with the PR head sha from that round's plan. If this session was started with instructions to report an outcome by running a command, as review-watcher sessions are, run that command now with this outcome and the PR head sha from the plan, exactly once.
 
 ## Rules
 
