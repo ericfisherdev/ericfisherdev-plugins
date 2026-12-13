@@ -127,6 +127,7 @@ For an unattended loop, pair it with a review command that never stops to ask, s
 ## Follow-up rules
 
 - A new request or reply that arrives while a session is in flight is recorded and flags the entry; no second tab opens. When the session reports, newer activity than the session was dispatched for opens one follow-up review and emits `follow-up`.
+- A push never creates a new request or reply, so a request that was already handled is checked against the head its last session reported (`--head`). When the PR head differs, the PR is dispatched again with the `push` trigger (summary "the PR head moved since your last review"). This costs one `gh pr view` call per tick for each pending PR that has a reported head, and does nothing for a session that reported no head or is still in flight.
 - A PR is never dispatched twice at once.
 
 ## Events

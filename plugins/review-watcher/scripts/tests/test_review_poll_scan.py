@@ -50,10 +50,10 @@ def repo_flags(joined):
 
 
 class ReviewPollScanTest(unittest.TestCase):
-    def scan(self, gh, seen=None, repos=None, limit=100):
+    def scan(self, gh, seen=None, repos=None, limit=100, heads=None):
         client = gh_client.GhClient(runner=gh)
         return review_poll_scan.scan(client, ME, seen or {}, REPOS if repos is None else repos,
-                                     stale_days=10, now=NOW, limit=limit)
+                                     stale_days=10, now=NOW, limit=limit, heads=heads)
 
     def searches(self, gh):
         return [joined for joined, _ in gh.calls if joined.startswith("search prs")]
@@ -130,6 +130,55 @@ class ReviewPollScanTest(unittest.TestCase):
         self.assertEqual(out["new"], [])
         self.assertEqual(out["already_handled"], 1)
         self.assertEqual(out["actionable"], 0)
+
+    # --- a push after the request ------------------------------------------------------------
+
+    SEEN = {"acme/widgets#10": "2026-09-21T10:00:00Z"}
+    REVIEWED = "a" * 40
+
+    def handled_pr(self, current_head):
+        return (FakeGh()
+                .on("search prs", search_result(("acme/widgets", 10)))
+                .on_lines("issues/10/timeline", [request_event(ME, "2026-09-21T10:00:00Z")])
+                .on_lines("pulls/10/comments", [])
+                .on("pr view 10", {"headRefOid": current_head}))
+
+    def test_should_report_a_handled_request_again_when_the_head_moved(self):
+        gh = self.handled_pr("b" * 40)
+        out = self.scan(gh, seen=self.SEEN, heads={"acme/widgets#10": self.REVIEWED})
+        self.assertEqual(out["already_handled"], 0)
+        entry = out["new"][0]
+        self.assertEqual((entry["trigger"], entry["activity_at"]), ("push", "2026-09-22T12:00:00Z"))
+        self.assertEqual((entry["repo"], entry["pr"]), ("acme/widgets", 10))
+
+    def test_should_leave_a_handled_request_alone_when_the_head_is_the_reviewed_one(self):
+        out = self.scan(self.handled_pr(self.REVIEWED), seen=self.SEEN, heads={"acme/widgets#10": self.REVIEWED})
+        self.assertEqual((out["new"], out["already_handled"]), ([], 1))
+
+    def test_should_match_an_abbreviated_reviewed_head(self):
+        out = self.scan(self.handled_pr(self.REVIEWED), seen=self.SEEN, heads={"acme/widgets#10": "aaaaaaa"})
+        self.assertEqual(out["new"], [])
+
+    def test_should_not_look_up_the_head_without_a_reported_head(self):
+        gh = self.handled_pr("b" * 40)
+        out = self.scan(gh, seen=self.SEEN, heads={})
+        self.assertEqual((out["new"], out["already_handled"]), ([], 1))
+        self.assertEqual(gh.count("pr view"), 0)
+
+    def test_should_not_look_up_the_head_of_a_request_that_is_new(self):
+        gh = self.handled_pr("b" * 40)
+        out = self.scan(gh, heads={"acme/widgets#10": self.REVIEWED})
+        self.assertEqual(out["new"][0]["trigger"], "requested")
+        self.assertEqual(gh.count("pr view"), 0)
+
+    def test_should_collect_reported_heads_only_for_prs_with_no_session_in_flight(self):
+        state = {"active": {"acme/widgets#2": {}},
+                 "done": {"acme/widgets#1": {"report": {"head_sha": "a" * 40}},
+                          "acme/widgets#2": {"report": {"head_sha": "b" * 40}},
+                          "acme/widgets#3": {"report": {"head_sha": None}},
+                          "acme/widgets#4": {}}}
+        self.assertEqual(review_poll_scan.reviewed_heads(state), {"acme/widgets#1": "a" * 40})
+        self.assertEqual(review_poll_scan.reviewed_heads({}), {})
 
     def test_should_count_stale_request_as_subset_of_pending_total(self):
         gh = (FakeGh()

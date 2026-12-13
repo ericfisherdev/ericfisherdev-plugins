@@ -216,6 +216,11 @@ class OrchestratorTest(unittest.TestCase):
         orchestrator.tick(self.ctx)
         self.assertEqual(self.events.emitted[0][1]["summary"], "the author replied to your review")
 
+    def test_should_describe_a_push_trigger(self):
+        self.scans.review = review_result([review_new(trigger="push")], [KEY])
+        orchestrator.tick(self.ctx)
+        self.assertEqual(self.events.emitted[0][1]["summary"], "the PR head moved since your last review")
+
     def test_should_end_the_prompt_with_the_after_report_command_when_set(self):
         self.make(cfg={"afterReportCommand": "/sessions close --self --tab-close"})
         self.scans.review = review_result([review_new()], [KEY])

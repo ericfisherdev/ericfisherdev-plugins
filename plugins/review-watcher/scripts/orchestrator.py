@@ -179,6 +179,8 @@ def apply_review(data, review, intents):
             continue
         if item.get("trigger") == "reply":
             summary = "the author replied to your review"
+        elif item.get("trigger") == "push":
+            summary = "the PR head moved since your last review"
         else:
             summary = f"review requested by {item.get('requester') or 'unknown'}"
         intents.append(dict(repo=item["repo"], pr=item["pr"], url=item.get("url", ""),
