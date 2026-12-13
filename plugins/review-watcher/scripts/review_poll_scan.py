@@ -68,8 +68,31 @@ def latest_human_reply(client, repo, number, me):
     return max(replies) if replies else ""
 
 
-def scan(client, me, seen, repos, stale_days=10, now=None, limit=100):
-    """Raises GhError for a repository name that is not owner/name, and for any gh failure."""
+def reviewed_heads(state):
+    """key -> head sha the last finished session reported, for PRs with no session in flight."""
+    active = state.get("active") or {}
+    heads = {}
+    for key, entry in (state.get("done") or {}).items():
+        head = (entry.get("report") or {}).get("head_sha")
+        if head and key not in active:
+            heads[key] = head
+    return heads
+
+
+def head_moved(client, repo, number, reviewed):
+    """Whether the PR head is no longer the commit the last session reviewed. `reviewed` may be abbreviated."""
+    current = client.json(["pr", "view", str(number), "-R", repo, "--json", "headRefOid"])["headRefOid"]
+    return not (current.startswith(reviewed) or reviewed.startswith(current))
+
+
+def scan(client, me, seen, repos, stale_days=10, now=None, limit=100, heads=None):
+    """Raises GhError for a repository name that is not owner/name, and for any gh failure.
+
+    `heads` is reviewed_heads(state). A PR whose request is already handled is still reported, with the
+    `push` trigger, when its head moved since the head the last session reported: a push creates no new
+    request or reply, so the request alone never brings the PR back.
+    """
+    heads = heads or {}
     bad = [r for r in repos if not is_full_name(r)]
     if bad:
         raise GhError(f"invalid repository name: {bad[0]!r}")
@@ -101,11 +124,15 @@ def scan(client, me, seen, repos, stale_days=10, now=None, limit=100):
             continue
 
         stored = seen.get(key)
+        pushed = False
         # Newer activity on a PR whose review is still in flight also goes into `new`: the
         # watcher records it in `seen` and dispatches the follow-up review afterwards.
         if stored is not None and not activity_at > stored:
-            out["already_handled"] += 1
-            continue
+            if key not in heads or not head_moved(client, repo, number, heads[key]):
+                out["already_handled"] += 1
+                continue
+            pushed = True
+            activity_at = now.strftime("%Y-%m-%dT%H:%M:%SZ")
         out["new"].append({
             "repo": repo,
             "pr": number,
@@ -116,7 +143,7 @@ def scan(client, me, seen, repos, stale_days=10, now=None, limit=100):
             "url": pr.get("url", ""),
             "last_reply_at": last_reply_at,
             "activity_at": activity_at,
-            "trigger": "reply" if last_reply_at and last_reply_at > requested_at else "requested",
+            "trigger": "push" if pushed else "reply" if last_reply_at and last_reply_at > requested_at else "requested",
         })
     out["actionable"] = len(out["new"])
     return out
@@ -134,7 +161,8 @@ def main():
     state = load_state(args.state)
     client = GhClient()
     me = resolve_me(client, args)
-    emit(scan(client, me, state.get("seen") or {}, args.repos, stale_days=args.stale_days, limit=args.limit))
+    emit(scan(client, me, state.get("seen") or {}, args.repos, stale_days=args.stale_days, limit=args.limit,
+              heads=reviewed_heads(state)))
 
 
 if __name__ == "__main__":
